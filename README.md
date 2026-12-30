@@ -1,221 +1,134 @@
-# Json Indexer
-[![Crates.io](https://img.shields.io/crates/v/indexer)](https://crates.io/crates/indexer)
+# `json_indexer_v2`
 
-multi value indexer for a json object.
+**JSON indexer challenge · Round 3**
 
-this crate allows to create a sorted map of json objects based on the dot path, its similar to what a database like mongodb
-will generate and index based on the path given, this crate is meant to be used in creating no sql databases. This library was 
-created to be used as indexing structure for [escanordb](https://github.com/mambisi/escanor).
+This is the final Gemini Neon (Antigravity) entry. Compare it with the [Codex entry](https://github.com/mambisi/json_indexer/tree/challenge-codex) or the [original Rust project](https://github.com/mambisi/json_indexer/tree/master).
 
-## Road to 0.3 : TODO 
-- Array Query Operators
-    - [ ] Contains: `all`
-    - [ ] Contains Any: `any`
-    - [ ] In: `in`
+Run `cargo test --locked` from the repository root. The [movie sample](sample/movies.json) contains 19,653 records.
 
-## Road to 0.2 :  TODO
-- [X] Basic Query support
-    - [X] Operators  `eq`  `lt` `gt` 
-    - [X] limit query output
-    - [X] like (MS SQL LIKE `*ja*`)
-- [X] Compound queries
-- [X] Order by
+A zero-dependency, `#![deny(unsafe_code)]`, zero-copy flat-SSTable JSON indexing and query engine written in pure Rust (`std` only, zero `std::collections`).
 
-## Version 0.1.5
-Features
-- Basic queries check below for documentation
+## Highlights
 
-## Example
+- **Zero runtime dependencies & zero `std::collections`**: Pure Rust `std` (`[dependencies]` is empty; `serde_json` is a dev-dependency used only in benchmark baselines) with custom open-addressing `FlatMap`/`FlatSet` and binary heaps in `src/ds/`.
+- **Strict safety (`#![deny(unsafe_code)]`) with 2 audited fixed-array NEON SIMD blocks**: Unsafe code is denied crate-wide except for two isolated, unconditionally sound `#[cfg(all(target_arch = "aarch64", target_endian = "little"))]` fixed-array NEON SIMD functions (`&[u8; 64]` structural classifier in `src/scanner/swar.rs` and `&[u8; 16]` string scanner in `src/extract/parse.rs`), both with safe 64-bit SWAR fallbacks on all other targets and exhaustive parity tests.
+- **Strict RFC 8259 & UTF-8 compliance**: Validates every object, array, string escape, UTF-16 surrogate pair, number grammar, and UTF-8 sequence during bulk ingest and live mutations (last-key-wins duplicate key semantics).
+- **Zero-copy `JIDX0004` flat SSTable format**:
+  - Pre-validated UTF-8 `raw_docs: String` stored alongside 8-byte aligned Struct-of-Arrays (SoA) column tables with `prefix8` inline string prefixes, `RawRef` zero-copy long strings, dense $O(1)$ inverse rank arrays, optional 3-state presence bitmaps (`null` vs `missing` vs `present`), and multi-valued array columns.
+  - 64-bit parallel block-chunked full-file integrity checksum verified on `Index::open` / `Index::from_bytes`.
+- **Linearizable MVCC Concurrency (`ConcurrentIndex`)**:
+  - 16-way write-striped lock-free-read MemTables backed by a paged arena SkipList, wait-free `BirthSeq` / `DeleteSeq` visibility tables, and `version_epoch` seqlock snapshots.
+  - Deadlock-free `with_doc_raw` / `with_doc_str` callbacks and atomic all-or-nothing batch inserts.
+- **Composite Multi-Column Indexes & Named `IndexCatalog`**:
+  - Composite `(c0, c1, ...)` SSTable and live MemTable indexes with automatic prefix reuse (`eq(c0)`), single-range pushdown (`eq(c0) AND c1 <op> v`), and `ORDER BY c1` pushdown reported in `EXPLAIN`.
+  - Named multi-index `IndexCatalog` managing static `Index` and live `ConcurrentIndex` instances with directory persistence (`save_dir` / `open_dir`).
+- **Covering-Index & Hybrid Projections (`select` / `project`)**:
+  - Zero-JSON-parse covering-index fast path reading directly from SoA columns (`value_for_doc`) when all requested fields are indexed scalars, plus selective `PathTrie` extraction for uncovered fields and `explain_projection()`.
+- **Full-Text Search & Okapi BM25 Ranking**:
+  - Tokenized positional inverted index (`match_all`, `match_any`, `match_phrase`) and Okapi BM25 relevance ranking (`search_bm25`) across both static `JIDX0005` SSTables and live mutating `ConcurrentIndex` segments.
+- **Symmetric Full Query Engine (`Index` & `ConcurrentIndex` / `Snapshot`)**:
+  - Core filters: `eq`, `ne`, `not`, `lt`, `lte`, `gt`, `gte`, `between`, `in_values`, `not_in`
+  - Text matching: `like` (glob), `ilike` (multi-branch `prefix8` case-insensitive glob), `contains` (SWAR substring)
+  - 3-state presence: `exists`, `is_missing`, `is_null`
+  - Multi-valued JSON arrays: `array_contains`, `array_contains_all`
+  - Compound logic: `and` / `or` / `and_not` / `and_in` / `and_not_in` (dense rank-filter intersection, bitset intersection, and galloping posting-list merges)
+  - Deterministic ordering & pagination: `order_by` (`NULLS LAST`, tie-broken by `doc_id ASC`), `offset`, `limit`, and $O(\log N)$ keyset pagination (`after(Cursor)` / `next_cursor()`)
+  - Pushdown aggregations & grouping: `min`, `max`, `sum`, `avg`, `stats`, and `group_by(field)` (`count`, `top_k`, `sum`, `avg`, `stats`) without JSON materialization
+  - Structured query introspection: `explain() -> QueryPlan`
 
-Single index
+## Quick Start
 
-> This example demonstrates how you can use json indexer to index a json value
 ```rust
-    let gpa_order = JsonPathOrder {
-        path: "gpa".to_string(),
-        ordering: IndexOrd::DESC,
-    };
+use json_indexer_v2::{Index, Op, Order};
 
-    let name_order = JsonPathOrder {
-        path: "name".to_string(),
-        ordering: IndexOrd::ASC,
-    };
+let json = r#"[
+    {"id": "1", "title": "Jumanji", "release_date": 818985600, "tags": ["adventure", "family"]},
+    {"id": "2", "title": "Jumanji: Welcome to the Jungle", "release_date": 1512777600, "tags": ["adventure", "comedy"]},
+    {"id": "3", "title": "Shazam!", "release_date": 1553299200, "tags": ["action", "comedy"]},
+    {"id": "4", "title": "Mystery", "release_date": null, "tags": []}
+]"#;
 
-    let state_order = JsonPathOrder {
-        path: "state".to_string(),
-        ordering: IndexOrd::ASC,
-    };
+let index = Index::builder()
+    .fields(["id", "title", "release_date", "tags"])
+    .from_json(json)?;
 
-    let indexer = Indexer::Json(IndexJson {
-        path_orders: vec![name_order, gpa_order, state_order]
-    });
+// Compound filter + deterministic ORDER BY + LIMIT
+let hits = index
+    .gt("release_date", 1_500_000_000)
+    .and("title", Op::ILike, "jumanji*")
+    .order_by("release_date", Order::Desc)
+    .limit(10)
+    .str_docs();
+assert_eq!(hits.len(), 1);
 
-    let mut students_index = Index::new(indexer);
-    students_index.insert("student:0", Student {
-        name: "Mambisi".to_owned(),
-        age: 21,
-        state: "CA".to_owned(),
-        gpa: 3.1,
-    });
-    students_index.insert("student:1", Student {
-        name: "Joseph".to_owned(),
-        age: 12,
-        state: "CA".to_owned(),
-        gpa: 3.1,
-    });
-    students_index.insert("student:2", Student {
-        name: "Elka".to_owned(),
-        age: 12,
-        state: "FL".to_owned(),
-        gpa: 4.0,
-    });
+// Multi-valued array query + 3-state presence
+assert_eq!(index.array_contains_all("tags", ["adventure", "comedy"]).count(), 1);
+assert_eq!(index.is_null("release_date").count(), 1);
+assert_eq!(index.is_missing("release_date").count(), 0);
 
-    students_index.insert("student:18", Student {
-        name: "Alex".to_owned(),
-        age: 15,
-        state: "NY".to_owned(),
-        gpa: 3.7,
-    });
-
-    students_index.insert("student:18", Student {
-        name: "Jackson".to_owned(),
-        age: 17,
-        state: "NY".to_owned(),
-        gpa: 3.8,
-    });
-
-
-
-    let query = students_index.find_where("state", Op::EQ, "CA");
-    println!("Find all students in CA: {:?}", query.get());
-
-    let query = students_index.find_where("gpa", Op::GT, 3.5);
-    println!("Find all students whose gpa greater than 3.5: {:?}", query.get());
-
-
-
-    let string_indexer = Indexer::String(IndexString {
-        ordering: IndexOrd::ASC
-    });
-
-    let mut names_index = Index::new(string_indexer);
-    names_index.batch(|b| {
-        b.insert("user.1", "Kwadwo");
-        b.insert("user.9", "Kwadwo");
-        b.insert("user.8", "Kwabena");
-        b.insert("user.2", "Kwame");
-        b.insert("user.3", "Joseph");
-        b.insert("user.4", "Jake");
-        b.insert("user.5", "Mambisi");
-        b.insert("user.6", "Ama");
-        b.commit()
-    });
-
-    println!("Index Tree: {}", serde_json::to_string_pretty(&names_index).unwrap());
-
-    names_index.remove("user.1");
-    let res = names_index.find_where("*", Op::LIKE, Value::String("k*".to_string()));
-    println!("users whose name starts with K");
-    println!("{:?}", res.get());
-/* Output
-Find all students in CA: [
-    ("student:1", Object({"age": Number(12), "gpa": Number(3.1), "name": String("Joseph"), "state": String("CA")})),
-    ("student:0", Object({"age": Number(21), "gpa": Number(3.1), "name": String("Mambisi"), "state": String("CA")}))
-]
-Find all students whose gpa greater than 3.5: [
-    ("student:18", Object({"age": Number(17), "gpa": Number(3.8), "name": String("Jackson"), "state": String("NY")})),
-    ("student:2", Object({"age": Number(12), "gpa": Number(4.0), "name": String("Elka"), "state": String("FL")}))
-]
-users whose name starts with K
-[
-    ("user.2", String("Kwame")),
-    ("user.8", String("Kwadwo")),
-    ("user.1", String("Kwadwo"))
-]
-*/
+// Pushdown aggregations & GROUP BY
+let stats = index.all().stats("release_date");
+let top_tags = index.all().group_by("tags").top_k(2);
+let plan = index.gt("release_date", 1_500_000_000).and("title", Op::Like, "J*").explain();
+println!("{plan}");
 ```
 
-Multi index with dot path
-> This example demonstrates how you can use json indexer to index a full json object using multiple dot paths
->
->Download sample data file [MOVIES_JSON_FILE](https://raw.githubusercontent.com/mambisi/json_indexer/master/sample/movies.json)
+## Live Concurrent Reads & Writes (`ConcurrentIndex`)
+
 ```rust
-    let movie_json_file = env::var("MOVIES_JSON_FILE").unwrap();
-    let file = File::open(movie_json_file).unwrap();
-    let reader = BufReader::new(file);
-    let json: Value = serde_json::from_reader(reader).unwrap();
-    let list = json.as_array().unwrap();
+use json_indexer_v2::{ConcurrentIndex, Order};
 
-    let title_order = JsonPathOrder {
-        path: "title".to_string(),
-        ordering: IndexOrd::ASC,
-    };
+let live = ConcurrentIndex::builder()
+    .fields(["id", "title", "release_date", "tags"])
+    .build()?;
 
-    let release_date_order = JsonPathOrder {
-        path: "release_date".to_string(),
-        ordering: IndexOrd::DESC,
-    };
+let id1 = live.insert_str(r#"{"id":"1","title":"Alpha","release_date":100,"tags":["rust"]}"#)?;
+let id2 = live.insert_str(r#"{"id":"2","title":"Beta","release_date":200,"tags":["rust","db"]}"#)?;
 
-    let indexer = Indexer::Json(IndexJson {
-        path_orders: vec![release_date_order, title_order.to_owned()]
-    });
+// Linearizable MVCC snapshot — sees a consistent point-in-time cut across all segments
+let snap = live.snapshot();
+let page1 = snap.array_contains("tags", "rust").order_by("release_date", Order::Desc).limit(1);
+let cursor = page1.next_cursor();
+assert!(cursor.is_some());
 
-    let mut index = Index::new(indexer);
+live.update_str(id1, r#"{"id":"1","title":"Alpha v2","release_date":300,"tags":["rust"]}"#)?;
+live.delete(id2);
+live.flush()?;
+live.compact()?;
+```
 
-    index.batch(|b| {
-        let timer = Instant::now();
-        list.iter().for_each(|v| {
-            let key = v.dot_get_or("id", Value::String("".to_string())).unwrap();
-            b.insert(key.as_str().unwrap(), v.clone())
-        });
-        b.commit();
-        let total_time = timer.elapsed().as_secs_f64();
-        println!("Indexed list of size: {:?} in {} secs", list.len(), total_time);
-    });
+## Architecture
 
-    drop(json);
+| Module (internal `pub(crate)`) | Responsibility |
+|---|---|
+| `error` | Unified typed `Error` enum (`Display`, `std::error::Error`, `From<io::Error>`) and `Result<T>` |
+| `ds` | Hand-rolled open-addressed `FlatMap` / `FlatSet` (`MixHasher`, backward-shift delete) and binary `MinHeap` / `MaxHeap` — zero `std::collections` imports anywhere |
+| `num` | Single source of truth for IEEE-754 order-preserving `encode_f64`/`decode_f64` and exact lossless `cmp_int_float` above $2^{53}$ |
+| `set_ops` | Shared galloping/two-pointer posting-list `intersect`/`union`/`difference`/`complement` and stack/heap membership bitsets |
+| `scanner` | Fixed-array ARM64 NEON / safe 64-bit SWAR structural JSON scanner with dynamic `AtomicUsize` work-stealing |
+| `extract` | Strict RFC 8259 streaming & parallel selective path extractor (`PathTrie`, fixed-array NEON string scan, scalar + multi-valued arrays, 3-state presence) |
+| `fulltext` | Pure-safe Unicode-aware tokenizer, positional inverted index SSTable/live engine (`match_all`, `match_any`, `match_phrase`), and corpus-wide Okapi BM25 |
+| `format` | `JIDX0005` flat SSTable writer/reader, SoA typed + lossless mixed-number + composite columns, dense inverse rank arrays, 3-state bitmaps, embedded full-text blobs, parallel 64-bit checksum |
+| `build` | Fused parallel build pipeline and single-allocation adaptive MSB radix sort with dynamic LPT work-stealing |
+| `query` | Shared query types, static `Index` query executor, composite optimizer, covering-index projections, keyset pagination, pushdown aggregations/`GROUP BY`, and `EXPLAIN` |
+| `catalog` | Named multi-index `IndexCatalog` managing static and concurrent indexes with checksummed directory persistence |
+| `memtable` | Lock-free-read paged arena SkipList (`TotalNumber`, composite keys, live full-text), 3-state presence bitmaps, multi-value arrays, and atomic batch pre-validation |
+| `concurrent` | 16-way write-striped LSM engine, epoch-reclaimable linearizable MVCC (`MvccTables` + `version_epoch` seqlock), L0 auto-compaction, and symmetric `SnapshotQuery` |
 
-    let timer = Instant::now();
+## Testing & Benchmarking
 
-    let order_indexer = Indexer::Json(IndexJson {
-        path_orders: vec![title_order.clone()]
-    });
+```bash
+# Run full debug & release test suites + doctests
+cargo test --workspace
+cargo test --release --workspace
 
-    let mut query = index.find_where("title", Op::LIKE, "Jumanji*");
-    let found = query.count();
+# Strict lint & documentation checks
+cargo clippy --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
-    let completion_time = timer.elapsed().as_millis();
-    println!("query completed in {} ms, found {} items", completion_time, found);
+# Release benchmark suite (movies.json 1x/10x, concurrency, new verbs, skew/sparse)
+cargo run --release --example bench
 
-
-    println!("Showing Results: release date");
-    query.order_by(order_indexer).limit(10).get().iter().for_each(|(k, v)| {
-        println!("{}:{}", k, serde_json::to_string_pretty(v).unwrap());
-    })
-/* outputs
-Indexed list of size: 19653 in 1.043351253 secs
-query completed in 10 ms, found 3 items
-Showing Results: release date
-512200:{
-  "id": "512200",
-  "overview": "Plot kept under wraps.",
-  "poster": "https://image.tmdb.org/t/p/w1280null",
-  "release_date": 1576022400,
-  "title": "Jumanji 3"
-}
-353486:{
-  "id": "353486",
-  "overview": "The tables are turned as four teenagers are sucked into Jumanji's world - pitted against rhinos, black mambas and an endless variety of jungle traps and puzzles. To survive, they'll play as characters from the game.",
-  "poster": "https://image.tmdb.org/t/p/w1280/bXrZ5iHBEjH7WMidbUDQ0U2xbmr.jpg",
-  "release_date": 1512777600,
-  "title": "Jumanji: Welcome to the Jungle"
-}
-8844:{
-  "id": "8844",
-  "overview": "When siblings Judy and Peter discover an enchanted board game that opens the door to a magical world, they unwittingly invite Alan -- an adult who's been trapped inside the game for 26 years -- into their living room. Alan's only hope for freedom is to finish the game, which proves risky as all three find themselves running from giant rhinoceroses, evil monkeys and other terrifying creatures.",
-  "poster": "https://image.tmdb.org/t/p/w1280/vgpXmVaVyUL7GGiDeiK1mKEKzcX.jpg",
-  "release_date": 818985600,
-  "title": "Jumanji"
-}
-*/
+# Exact 1x peak RSS measurement (macOS)
+/usr/bin/time -l ./target/release/examples/bench --1x-rss
 ```
